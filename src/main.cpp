@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <utility>
 
 // ---------------------------------------------------------------- tasks
@@ -763,6 +764,15 @@ private:
         return view;
     }
 
+    static LayerShellQt::Window::Anchors anchors(
+        std::initializer_list<LayerShellQt::Window::Anchor> list)
+    {
+        LayerShellQt::Window::Anchors result;
+        for (auto anchor : list)
+            result |= anchor;
+        return result;
+    }
+
     LayerShellQt::Window *attachLayer(QQuickView *view,
                                       LayerShellQt::Window::Layer layer,
                                       LayerShellQt::Window::Anchors anchors,
@@ -793,16 +803,19 @@ private:
         wallpaper->setPosition(geo.topLeft());
         wallpaper->setFlag(Qt::WindowTransparentForInput, true);
         attachLayer(wallpaper, LayerShellQt::Window::LayerBackground,
-                    LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight
-                        | LayerShellQt::Window::AnchorTop | LayerShellQt::Window::AnchorBottom,
+                    anchors({LayerShellQt::Window::AnchorLeft,
+                             LayerShellQt::Window::AnchorRight,
+                             LayerShellQt::Window::AnchorTop,
+                             LayerShellQt::Window::AnchorBottom}),
                     0, LayerShellQt::Window::KeyboardInteractivityNone);
 
         QQuickView *panel = makeView(screen, "Panel.qml");
         panel->resize(geo.width(), m_panelHeight);
         panel->setPosition(QPoint(geo.x(), geo.y() + geo.height() - m_panelHeight));
         attachLayer(panel, LayerShellQt::Window::LayerBottom,
-                    LayerShellQt::Window::AnchorLeft | LayerShellQt::Window::AnchorRight
-                        | LayerShellQt::Window::AnchorBottom,
+                    anchors({LayerShellQt::Window::AnchorLeft,
+                             LayerShellQt::Window::AnchorRight,
+                             LayerShellQt::Window::AnchorBottom}),
                     m_panelHeight, LayerShellQt::Window::KeyboardInteractivityNone);
 
         QQuickView *launcher = makeView(screen, "LauncherPopup.qml");
@@ -810,8 +823,8 @@ private:
         launcher->resize(lw, 440);
         launcher->setPosition(QPoint(geo.x() + 8, geo.y() + geo.height() - m_panelHeight - 448));
         if (auto *layer = attachLayer(launcher, LayerShellQt::Window::LayerTop,
-                                      LayerShellQt::Window::AnchorBottom
-                                          | LayerShellQt::Window::AnchorLeft,
+                                      anchors({LayerShellQt::Window::AnchorBottom,
+                                               LayerShellQt::Window::AnchorLeft}),
                                       0, LayerShellQt::Window::KeyboardInteractivityOnDemand))
             layer->setMargins(QMargins(8, 0, 0, m_panelHeight + 8));
 

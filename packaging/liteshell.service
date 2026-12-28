@@ -1,0 +1,12 @@
+[Unit]
+Description=LiteShell panel (plasmashell replacement)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/liteshell
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LiteShell
+Comment=Minimal Plasma panel replacement
+Exec=liteshell
+Icon=utilities-system-runner
+Categories=System;
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=1

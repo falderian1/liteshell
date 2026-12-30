@@ -1,18 +1,13 @@
 # Maintainer: LiteShell contributors
-# Prebuilt package: installs the GitHub release archive built by GitHub Actions.
-# Source build recipe lives in PKGBUILD.source:
-#
-#   makepkg -si -p PKGBUILD.source
-
 pkgname=liteshell
 pkgver=0.1.0
 pkgrel=2
-pkgdesc='Minimal Plasma 6 shell replacement for KWin Wayland (panel, launcher, media, vitals, control center) (prebuilt)'
+pkgdesc="Minimal Plasma 6 shell replacement for KWin Wayland (panel, launcher, media, vitals, control center)"
 arch=('x86_64')
-url='https://github.com/falderian1/liteshell'
 license=('GPL-2.0-or-later')
 depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'kglobalaccel' 'kglobalacceld'
          'layer-shell-qt' 'wayland')
+makedepends=('cmake' 'pkgconf')
 optdepends=('wireplumber: volume via wpctl'
             'libpulse: volume via pactl'
             'brightnessctl: brightness fallback when PowerDevil/sysfs unavailable'
@@ -22,18 +17,18 @@ optdepends=('wireplumber: volume via wpctl'
             'power-profiles-daemon: power profile switching'
             'systemsettings: KDE Settings button'
             'nvidia-utils: NVIDIA GPU usage/temperature')
-options=('!strip' '!debug')
+source=()
+sha256sums=()
 
-_asset="liteshell-$pkgver-x86_64.tar.gz"
-_url="https://github.com/falderian1/liteshell/releases/download/v$pkgver"
-source=("$_url/$_asset" "$_url/$_asset.sha256")
-sha256sums=('SKIP' 'SKIP')
+if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
+  BUILDDIR="$startdir/target/makepkg"
+fi
 
-prepare() {
-  cd "$srcdir"
-  sha256sum -c "$_asset.sha256"
+build() {
+  cmake -S "$startdir" -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
 }
 
 package() {
-  cp -a "$srcdir/${_asset%.tar.gz}/." "$pkgdir/"
+  DESTDIR="$pkgdir" cmake --install build
 }

@@ -14,12 +14,16 @@
 #include <QAction>
 #include <QAbstractListModel>
 #include <QColor>
+#include <QCursor>
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
 #include <QLockFile>
+#include <QPointer>
 #include <QPixmap>
 #include <QProcess>
 #include <QQmlContext>
@@ -34,6 +38,16 @@
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTimer>
+
+#include "clipboard.h"
+#include "config.h"
+#include "media.h"
+#include "notifications.h"
+#include "power.h"
+#include "systemcontrol.h"
+#include "theme.h"
+#include "tray.h"
+#include "vitals.h"
 
 #include <LayerShellQt/Window>
 
@@ -57,6 +71,7 @@ public:
         IconRole,
         ActiveRole,
         MinimizedRole,
+        AttentionRole,
     };
 
     explicit TaskModel(QObject *parent = nullptr)
@@ -77,6 +92,7 @@ public:
         case IconRole: return t.icon;
         case ActiveRole: return t.active;
         case MinimizedRole: return t.minimized;
+        case AttentionRole: return t.attention;
         default: return {};
         }
     }
@@ -89,24 +105,25 @@ public:
             {IconRole, "iconName"},
             {ActiveRole, "active"},
             {MinimizedRole, "minimized"},
+            {AttentionRole, "demandsAttention"},
         };
     }
 
     // Called by the Wayland protocol layer. `window` is the opaque
     // org_kde_plasma_window proxy pointer.
     void upsert(void *window, const QString &title, const QString &appId,
-                const QString &icon, bool active, bool minimized)
+                const QString &icon, bool active, bool minimized, bool attention = false)
     {
         const int row = rowOf(window);
         if (row < 0) {
             beginInsertRows({}, m_tasks.size(), m_tasks.size());
-            m_tasks.append({window, title, appId, icon, active, minimized});
+            m_tasks.append({window, title, appId, icon, active, minimized, attention});
             endInsertRows();
             return;
         }
         Task &t = m_tasks[row];
         const bool changed = t.title != title || t.appId != appId || t.icon != icon
-            || t.active != active || t.minimized != minimized;
+            || t.active != active || t.minimized != minimized || t.attention != attention;
         if (!changed)
             return;
         t.title = title;
@@ -114,8 +131,9 @@ public:
         t.icon = icon;
         t.active = active;
         t.minimized = minimized;
+        t.attention = attention;
         const QModelIndex idx = index(row);
-        emit dataChanged(idx, idx, {TitleRole, AppIdRole, IconRole, ActiveRole, MinimizedRole});
+        emit dataChanged(idx, idx, {TitleRole, AppIdRole, IconRole, ActiveRole, MinimizedRole, AttentionRole});
     }
 
     void remove(void *window)
@@ -143,6 +161,20 @@ public:
             Q_EMIT activationRequested(m_tasks[row].window);
     }
 
+    Q_INVOKABLE void move(int from, int to)
+    {
+        if (m_tasks.isEmpty())
+            return;
+        from = qBound(0, from, m_tasks.size() - 1);
+        to = qBound(0, to, m_tasks.size() - 1);
+        if (from == to)
+            return;
+        const int dest = to > from ? to + 1 : to;
+        beginMoveRows({}, from, from, {}, dest);
+        m_tasks.move(from, to);
+        endMoveRows();
+    }
+
     // Meta+1..9 entry point, numbering follows visible bar order.
     void activateByNumber(int number)
     {
@@ -163,6 +195,7 @@ private:
         QString icon;
         bool active = false;
         bool minimized = false;
+        bool attention = false;
     };
 
     QList<Task> m_tasks;
@@ -234,6 +267,7 @@ private:
 
     static constexpr uint32_t kStateActive = 0x1;
     static constexpr uint32_t kStateMinimized = 0x2;
+    static constexpr uint32_t kStateDemandsAttention = 0x80;
     static constexpr uint32_t kStateSkipTaskbar = 0x1000;
 
     static void onGlobal(void *data, wl_registry *registry, uint32_t name,
@@ -287,11 +321,35 @@ private:
         org_kde_plasma_window_add_listener(proxy, windowListener(), self);
     }
 
+    static void onMgmtUint(void *,
+                           org_kde_plasma_window_management *,
+                           uint32_t)
+    {
+    }
+    static void onMgmtArray(void *,
+                            org_kde_plasma_window_management *,
+                            wl_array *)
+    {
+    }
+    static void onMgmtStr(void *,
+                          org_kde_plasma_window_management *,
+                          const char *)
+    {
+    }
+    static void onMgmt2(void *, org_kde_plasma_window_management *)
+    {
+    }
+
     static const org_kde_plasma_window_management_listener *managementListener()
     {
         static const org_kde_plasma_window_management_listener listener = [] {
             org_kde_plasma_window_management_listener l{};
+            l.show_desktop_changed = onMgmtUint;
+            l.window = onMgmtUint;
+            l.stacking_order_changed = onMgmtArray;
+            l.stacking_order_uuid_changed = onMgmtStr;
             l.window_with_uuid = onWindowWithUuid;
+            l.stacking_order_changed_2 = onMgmt2;
             return l;
         }();
         return &listener;
@@ -319,6 +377,7 @@ private:
     {
         if (auto *ws = stateFor(data, proxy)) {
             ws->appId = QString::fromUtf8(appId ? appId : "");
+            qInfo().noquote() << "[task] app_id:" << (ws->appId.isEmpty() ? QStringLiteral("<empty>") : ws->appId);
             if (ws->icon.isEmpty())
                 ws->icon = iconForAppId(ws->appId);
             static_cast<PlasmaWindowClient *>(data)->sync(ws);
@@ -337,8 +396,13 @@ private:
     {
         if (auto *ws = stateFor(data, proxy)) {
             ws->icon = QString::fromUtf8(name ? name : "");
+            qInfo().noquote() << "[task] themed icon for" << ws->appId << "->"
+                              << (ws->icon.isEmpty() ? QStringLiteral("<empty>") : ws->icon);
+            const QString themed = ws->icon;
             if (ws->icon.isEmpty())
                 ws->icon = iconForAppId(ws->appId);
+            if (!ws->icon.isEmpty() && ws->icon != themed)
+                qInfo().noquote() << "[task] using icon for" << ws->appId << "->" << ws->icon;
             static_cast<PlasmaWindowClient *>(data)->sync(ws);
         }
     }
@@ -367,6 +431,46 @@ private:
         }
     }
 
+    // Unused events: no-op slots so libwayland never aborts on NULL.
+    static void onIgnore2(void *,
+                          org_kde_plasma_window *)
+    {
+    }
+    static void onIgnoreStr(void *,
+                            org_kde_plasma_window *,
+                            const char *)
+    {
+    }
+    static void onIgnoreInt32(void *,
+                              org_kde_plasma_window *,
+                              int32_t)
+    {
+    }
+    static void onIgnoreParent(void *,
+                               org_kde_plasma_window *,
+                               org_kde_plasma_window *)
+    {
+    }
+    static void onIgnoreGeometry(void *,
+                                 org_kde_plasma_window *,
+                                 int32_t,
+                                 int32_t,
+                                 uint32_t,
+                                 uint32_t)
+    {
+    }
+    static void onIgnoreUint32(void *,
+                               org_kde_plasma_window *,
+                               uint32_t)
+    {
+    }
+    static void onIgnoreAppMenu(void *,
+                                org_kde_plasma_window *,
+                                const char *,
+                                const char *)
+    {
+    }
+
     static const org_kde_plasma_window_listener *windowListener()
     {
         static const org_kde_plasma_window_listener listener = [] {
@@ -374,9 +478,23 @@ private:
             l.title_changed = onTitle;
             l.app_id_changed = onAppId;
             l.state_changed = onState;
+            l.virtual_desktop_changed = onIgnoreInt32;
             l.themed_icon_name_changed = onIconName;
             l.unmapped = onUnmapped;
             l.initial_state = onInitialState;
+            l.parent_window = onIgnoreParent;
+            l.geometry = onIgnoreGeometry;
+            l.icon_changed = onIgnore2;
+            l.pid_changed = onIgnoreUint32;
+            l.virtual_desktop_entered = onIgnoreStr;
+            l.virtual_desktop_left = onIgnoreStr;
+            l.application_menu = onIgnoreAppMenu;
+            l.activity_entered = onIgnoreStr;
+            l.activity_left = onIgnoreStr;
+            l.resource_name_changed = onIgnoreStr;
+            l.client_geometry = onIgnoreGeometry;
+            l.mapped = onIgnore2;
+            l.resource_class_changed = onIgnoreStr;
             return l;
         }();
         return &listener;
@@ -390,12 +508,19 @@ private:
             return {};
         const QString path = QStandardPaths::locate(
             QStandardPaths::ApplicationsLocation, appId + QStringLiteral(".desktop"));
-        if (path.isEmpty())
+        if (path.isEmpty()) {
+            qWarning().noquote() << "[task] no desktop file for app_id" << appId;
             return {};
+        }
         QSettings desktop(path, QSettings::IniFormat);
         desktop.beginGroup(QStringLiteral("Desktop Entry"));
         const QString icon = desktop.value(QStringLiteral("Icon")).toString();
         desktop.endGroup();
+        if (icon.isEmpty())
+            qWarning().noquote() << "[task] desktop file" << path << "has no Icon=";
+        else
+            qInfo().noquote() << "[task] desktop icon for" << appId << "->" << icon
+                              << "from" << path;
         return icon;
     }
 
@@ -404,9 +529,14 @@ private:
         const bool skip = (ws->state & kStateSkipTaskbar) != 0;
         const bool shouldList = ws->announced && !skip;
         if (shouldList) {
+            if (!ws->listed)
+                qInfo().noquote() << "[task] listed:" << ws->appId
+                                  << "title:" << ws->title
+                                  << "icon:" << (ws->icon.isEmpty() ? QStringLiteral("<none>") : ws->icon);
             m_model->upsert(ws->proxy, ws->title, ws->appId, ws->icon,
                             (ws->state & kStateActive) != 0,
-                            (ws->state & kStateMinimized) != 0);
+                            (ws->state & kStateMinimized) != 0,
+                            (ws->state & kStateDemandsAttention) != 0);
             ws->listed = true;
         } else if (ws->listed) {
             m_model->remove(ws->proxy);
@@ -652,17 +782,41 @@ public:
         const QSize out = requestedSize.isValid() ? requestedSize : QSize(48, 48);
         if (size)
             *size = out;
-        QIcon icon = QFileInfo::exists(id) ? QIcon(id)
-                                           : QIcon::fromTheme(id);
+        QString name = id;
+        const int queryPos = name.indexOf(QLatin1Char('?'));
+        if (queryPos >= 0)
+            name.truncate(queryPos);
+        const bool fromFile = QFileInfo::exists(name);
+        QIcon icon = fromFile ? QIcon(name) : QIcon::fromTheme(name);
         QPixmap pm = icon.pixmap(out);
-        if (pm.isNull())
-            pm = QIcon::fromTheme(QStringLiteral("application-x-executable")).pixmap(out);
+        QString source = fromFile ? QStringLiteral("file") : QStringLiteral("theme");
         if (pm.isNull()) {
+            source = fromFile ? QStringLiteral("bad-file")
+                              : QStringLiteral("fallback:application-x-executable");
+            pm = QIcon::fromTheme(QStringLiteral("application-x-executable")).pixmap(out);
+        }
+        if (pm.isNull()) {
+            source = QStringLiteral("MISSING");
             pm = QPixmap(out);
             pm.fill(Qt::transparent);
         }
+        const QString themeName = QIcon::themeName();
+        const QString signature = name + QLatin1Char('|') + themeName + QLatin1Char('|') + source;
+        if (!m_logged.contains(signature)) {
+            m_logged.insert(signature);
+            if (source == QLatin1String("theme") || source == QLatin1String("file")) {
+                qInfo().noquote() << "[icon] resolved" << name << "via" << source
+                                  << "theme:" << themeName;
+            } else {
+                qWarning().noquote() << "[icon] missing" << name << "in theme" << themeName
+                                     << "->" << source;
+            }
+        }
         return pm;
     }
+
+private:
+    QSet<QString> m_logged;
 };
 
 // ---------------------------------------------------------------- shell
@@ -674,27 +828,29 @@ public:
     explicit Shell(bool headless = false)
         : QObject()
     {
-        m_settings = new QSettings(QStringLiteral("liteshell"), QStringLiteral("liteshell"), this);
-        m_panelHeight = m_settings->value(QStringLiteral("panelHeight"), 44).toInt();
-
+        m_config = new Config(this);
+        m_theme = new Theme(this);
         m_tasks = new TaskModel(this);
         m_launcher = new LauncherModel(this);
         m_wayland = new PlasmaWindowClient(m_tasks, this);
-
         connect(m_tasks, &TaskModel::activationRequested,
                 m_wayland, &PlasmaWindowClient::activate);
 
         if (headless)
             return;
 
+        m_media = new MediaController(this);
+        m_vitals = new VitalsController(this);
+        m_control = new SystemControl(this);
+        m_power = new PowerManager(this);
+        m_clipboard = new ClipboardManager(this);
+        m_notifications = new NotificationServer(this);
+        m_tray = new SystemTray(this);
+
         m_engine = new QQmlEngine(this);
-        m_engine->rootContext()->setContextProperty(QStringLiteral("taskModel"), m_tasks);
-        m_engine->rootContext()->setContextProperty(QStringLiteral("launcherModel"), m_launcher);
-        m_engine->rootContext()->setContextProperty(
-            QStringLiteral("wallpaperPath"),
-            m_settings->value(QStringLiteral("wallpaper"), QString()).toString());
-        m_engine->rootContext()->setContextProperty(QStringLiteral("shell"), this);
+        applyContext(m_engine->rootContext());
         m_engine->addImageProvider(QStringLiteral("appicon"), new IconProvider());
+        m_engine->addImageProvider(QStringLiteral("tray"), new TrayIconProvider(m_tray));
 
         registerShortcuts();
 
@@ -706,27 +862,128 @@ public:
             connect(qGuiApp, &QGuiApplication::screenRemoved, this,
                     [this](QScreen *s) { destroyForScreen(s); });
         }
+        m_geometryTimer.setSingleShot(true);
+        m_geometryTimer.setInterval(80);
+        connect(&m_geometryTimer, &QTimer::timeout, this,
+                [this]() { updatePanelGeometry(); });
+        connect(m_config, &Config::panelHeightChanged, this,
+                [this]() { m_geometryTimer.start(); });
+        connect(m_config, &Config::panelPositionChanged, this,
+                [this]() { m_geometryTimer.start(); });
+        connect(m_notifications, &NotificationServer::toastChanged, this,
+                [this]() { updateToastWindows(); });
+        connect(m_tray, &SystemTray::menuRequested, this, [this]() {
+            QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
+            if (!screen)
+                screen = QGuiApplication::primaryScreen();
+            if (!screen)
+                return;
+            auto it = m_windows.find(screen);
+            if (it == m_windows.end())
+                return;
+            OutputWindows &windows = it.value();
+            QQuickView *menu = windows.traymenu;
+            if (!menu)
+                menu = createPopupFor(screen, windows, QStringLiteral("traymenu"));
+            if (!menu)
+                return;
+            qInfo().noquote() << "[popup] show traymenu screen:" << screen->name()
+                              << "at cursor" << QCursor::pos();
+            hideAllPopups(screen, menu);
+            QPointer<QQuickView> ptr(menu);
+            QTimer::singleShot(0, this, [this, ptr]() {
+                if (ptr)
+                    showPopupView(ptr);
+            });
+        });
+        connect(m_control, &SystemControl::osdRequested, this,
+                [this](const QString &kind, int value, bool muted) {
+            showOsd(kind, value, muted);
+        });
+        m_osdTimer.setSingleShot(true);
+        m_osdTimer.setInterval(1400);
+        connect(&m_osdTimer, &QTimer::timeout, this, [this]() {
+            for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
+                if (it.value().osd)
+                    it.value().osd->hide();
+            }
+        });
+        updateToastWindows();
+    }
+
+    ~Shell() override
+    {
+        for (auto it = m_windows.begin(); it != m_windows.end(); ++it)
+            deleteWindows(it.value());
+        m_windows.clear();
+        delete m_engine;
+        m_engine = nullptr;
     }
 
     TaskModel *tasks() const { return m_tasks; }
     LauncherModel *launcher() const { return m_launcher; }
 
-    Q_INVOKABLE void toggleLauncher(const QString &screenName)
+    Q_INVOKABLE void togglePopup(const QString &name, const QString &screenName)
+    {
+        togglePopupAt(name, screenName, -1, 0);
+    }
+
+    // anchorX/anchorWidth: widget global geometry, -1 = default edge.
+    Q_INVOKABLE void togglePopupAt(const QString &name,
+                                   const QString &screenName,
+                                   int anchorX,
+                                   int anchorWidth)
     {
         QScreen *screen = screenByName(screenName);
         auto it = m_windows.find(screen);
-        if (it == m_windows.end())
+        if (it == m_windows.end()) {
+            qWarning().noquote() << "[popup]" << name << "requested on unknown screen" << screenName;
             return;
-        QQuickView *popup = it.value().launcher;
-        if (popup->isVisible())
-            hideLauncher(screen);
-        else
-            showLauncher(screen);
+        }
+        QQuickView *target = popupFor(it.value(), name);
+        if (!target)
+            target = createPopupFor(screen, it.value(), name);
+        if (!target) {
+            qWarning().noquote() << "[popup] unknown popup name" << name;
+            return;
+        }
+        if (target->isVisible()) {
+            qInfo().noquote() << "[popup] hide" << name << "screen:"
+                              << (screen ? screen->name() : screenName);
+            hidePopupView(target);
+            return;
+        }
+        qInfo().noquote() << "[popup] show" << name << "screen:"
+                          << (screen ? screen->name() : screenName)
+                          << (anchorX >= 0 ? QStringLiteral("anchored") : QStringLiteral("edge"));
+        hideAllPopups(screen, target);
+        if (name == QLatin1String("launcher"))
+            m_launcher->setFilter(QString());
+        QPointer<QQuickView> ptr(target);
+        const QString popupName = name;
+        QTimer::singleShot(0, this, [this, ptr, popupName, screen,
+                                     anchorX, anchorWidth]() {
+            if (!ptr)
+                return;
+            if (popupName == QLatin1String("launcher")) {
+                if (QQuickItem *root = ptr->rootObject())
+                    QMetaObject::invokeMethod(root, "resetSearch");
+            }
+            if (anchorX >= 0 && screen)
+                placePopupAt(ptr, screen, anchorX, anchorWidth);
+            showPopupView(ptr);
+        });
     }
 
-    Q_INVOKABLE void closeLauncher(const QString &screenName)
+    Q_INVOKABLE void closePopup(const QString &screenName)
     {
-        hideLauncher(screenByName(screenName));
+        qInfo().noquote() << "[popup] close all on screen" << screenName;
+        hideAllPopups(screenByName(screenName), nullptr);
+    }
+
+    Q_INVOKABLE void launchKrunner()
+    {
+        QProcess::startDetached(QStringLiteral("krunner"), {});
     }
 
 private:
@@ -734,11 +991,25 @@ private:
         QQuickView *wallpaper = nullptr;
         QQuickView *panel = nullptr;
         QQuickView *launcher = nullptr;
+        QQuickView *calendar = nullptr;
+        QQuickView *vitals = nullptr;
+        QQuickView *control = nullptr;
+        QQuickView *settings = nullptr;
+        QQuickView *clipboard = nullptr;
+        QQuickView *notifications = nullptr;
+        QQuickView *traymenu = nullptr;
+        QQuickView *toast = nullptr;
+        QQuickView *osd = nullptr;
     };
 
     bool onWayland() const
     {
         return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
+    }
+
+    bool panelAtTop() const
+    {
+        return m_config->panelPosition() == QLatin1String("top");
     }
 
     QScreen *screenByName(const QString &name) const
@@ -750,9 +1021,87 @@ private:
         return QGuiApplication::primaryScreen();
     }
 
+    QQuickView *popupFor(const OutputWindows &windows, const QString &name) const
+    {
+        if (name == QLatin1String("launcher"))
+            return windows.launcher;
+        if (name == QLatin1String("calendar"))
+            return windows.calendar;
+        if (name == QLatin1String("vitals"))
+            return windows.vitals;
+        if (name == QLatin1String("control"))
+            return windows.control;
+        if (name == QLatin1String("settings"))
+            return windows.settings;
+        if (name == QLatin1String("clipboard"))
+            return windows.clipboard;
+        if (name == QLatin1String("notifications"))
+            return windows.notifications;
+        if (name == QLatin1String("traymenu"))
+            return windows.traymenu;
+        return nullptr;
+    }
+
+    QQuickView *createPopupFor(QScreen *screen, OutputWindows &windows,
+                               const QString &name)
+    {
+        const QRect geo = screen->geometry();
+        QQuickView *view = nullptr;
+        if (name == QLatin1String("launcher")) {
+            view = makePopup(screen, geo, "LauncherPopup.qml", 720, 440, false);
+            windows.launcher = view;
+        } else if (name == QLatin1String("calendar")) {
+            view = makePopup(screen, geo, "CalendarPopup.qml", 360, 340, true);
+            windows.calendar = view;
+        } else if (name == QLatin1String("vitals")) {
+            view = makePopup(screen, geo, "VitalsPopup.qml", 340, 220, true);
+            windows.vitals = view;
+        } else if (name == QLatin1String("control")) {
+            view = makePopup(screen, geo, "ControlCenterPopup.qml", 380, 700, true);
+            windows.control = view;
+        } else if (name == QLatin1String("settings")) {
+            view = makePopup(screen, geo, "SettingsPopup.qml", 400, 660, true);
+            windows.settings = view;
+        } else if (name == QLatin1String("clipboard")) {
+            view = makePopup(screen, geo, "ClipboardPopup.qml", 420, 460, true);
+            windows.clipboard = view;
+        } else if (name == QLatin1String("notifications")) {
+            view = makePopup(screen, geo, "NotificationsPopup.qml", 420, 560, true);
+            windows.notifications = view;
+        } else if (name == QLatin1String("traymenu")) {
+            view = makePopup(screen, geo, "TrayMenuPopup.qml", 320, 420, true);
+            if (view)
+                view->setProperty("_liteshellTrayMenu", true);
+            windows.traymenu = view;
+        }
+        if (view)
+            qInfo().noquote() << "[popup] created" << name << "on demand for screen"
+                              << screen->name();
+        return view;
+    }
+
+    void applyContext(QQmlContext *ctx)
+    {
+        if (!ctx)
+            return;
+        ctx->setContextProperty(QStringLiteral("taskModel"), m_tasks);
+        ctx->setContextProperty(QStringLiteral("launcherModel"), m_launcher);
+        ctx->setContextProperty(QStringLiteral("appConfig"), m_config);
+        ctx->setContextProperty(QStringLiteral("theme"), m_theme);
+        ctx->setContextProperty(QStringLiteral("shell"), this);
+        ctx->setContextProperty(QStringLiteral("media"), m_media);
+        ctx->setContextProperty(QStringLiteral("vitals"), m_vitals);
+        ctx->setContextProperty(QStringLiteral("control"), m_control);
+        ctx->setContextProperty(QStringLiteral("power"), m_power);
+        ctx->setContextProperty(QStringLiteral("clipboard"), m_clipboard);
+        ctx->setContextProperty(QStringLiteral("notifications"), m_notifications);
+        ctx->setContextProperty(QStringLiteral("tray"), m_tray);
+    }
+
     QQuickView *makeView(QScreen *screen, const char *file)
     {
         auto *view = new QQuickView(m_engine, nullptr);
+        applyContext(view->rootContext());
         view->setScreen(screen);
         view->setResizeMode(QQuickView::SizeRootObjectToView);
         view->setColor(QColorConstants::Transparent);
@@ -792,6 +1141,235 @@ private:
         return shell;
     }
 
+    static void setScope(LayerShellQt::Window *shell, const char *scope)
+    {
+        if (shell)
+            shell->setScope(QString::fromLatin1(scope));
+    }
+
+    void applyPopupPlacement(QQuickView *view, bool alignRight)
+    {
+        if (!onWayland() || !view)
+            return;
+        auto *layer = LayerShellQt::Window::get(view);
+        if (!layer)
+            return;
+        const bool atTop = panelAtTop();
+        const int gap = m_config->panelHeight() + 8;
+        const auto edge = atTop ? LayerShellQt::Window::AnchorTop
+                                : LayerShellQt::Window::AnchorBottom;
+        layer->setAnchors(alignRight ? anchors({edge, LayerShellQt::Window::AnchorRight})
+                                     : anchors({edge, LayerShellQt::Window::AnchorLeft}));
+        if (atTop) {
+            layer->setMargins(alignRight ? QMargins(0, gap, 8, 0)
+                                         : QMargins(8, gap, 0, 0));
+        } else {
+            layer->setMargins(alignRight ? QMargins(0, 0, 8, gap)
+                                         : QMargins(8, 0, 0, gap));
+        }
+    }
+
+    void placePopupAt(QQuickView *view, QScreen *screen,
+                      int anchorX, int anchorWidth)
+    {
+        if (!view || !screen)
+            return;
+        const QRect geo = screen->geometry();
+        const int w = view->width();
+        const int h = view->height();
+        int x = anchorX + anchorWidth / 2 - w / 2;
+        const int minX = geo.x() + 8;
+        const int maxX = geo.x() + geo.width() - w - 8;
+        x = maxX >= minX ? qBound(minX, x, maxX) : minX;
+        if (onWayland()) {
+            auto *layer = LayerShellQt::Window::get(view);
+            if (!layer)
+                return;
+            const bool atTop = panelAtTop();
+            const int gap = m_config->panelHeight() + 8;
+            const int right = geo.x() + geo.width() - (x + w);
+            const auto edge = atTop ? LayerShellQt::Window::AnchorTop
+                                    : LayerShellQt::Window::AnchorBottom;
+            layer->setAnchors(anchors({edge, LayerShellQt::Window::AnchorRight}));
+            layer->setMargins(atTop ? QMargins(0, gap, right, 0)
+                                    : QMargins(0, 0, right, gap));
+            layer->setExclusiveZone(0);
+        } else {
+            const int panelHeight = m_config->panelHeight();
+            const bool atTop = panelAtTop();
+            const int y = atTop ? geo.y() + panelHeight + 8
+                                : geo.y() + geo.height() - panelHeight - 8 - h;
+            view->setPosition(QPoint(x, y));
+        }
+    }
+
+    void applyToastPlacement(QQuickView *view, QScreen *screen)
+    {
+        if (!view || !screen)
+            return;
+        const QRect geo = screen->geometry();
+        if (onWayland()) {
+            if (auto *layer = LayerShellQt::Window::get(view)) {
+                layer->setAnchors(anchors({LayerShellQt::Window::AnchorTop,
+                                           LayerShellQt::Window::AnchorRight}));
+                layer->setMargins(QMargins(0, 12, 12, 0));
+                layer->setExclusiveZone(0);
+            }
+        } else {
+            view->setPosition(QPoint(geo.x() + geo.width() - view->width() - 12,
+                                     geo.y() + 12));
+        }
+    }
+
+    void applyOsdPlacement(QQuickView *view, QScreen *screen)
+    {
+        if (!view || !screen)
+            return;
+        const QRect geo = screen->geometry();
+        const int gap = panelAtTop() ? 56 : m_config->panelHeight() + 36;
+        if (onWayland()) {
+            if (auto *layer = LayerShellQt::Window::get(view)) {
+                layer->setAnchors(anchors({LayerShellQt::Window::AnchorBottom}));
+                layer->setMargins(QMargins(0, 0, 0, gap));
+                layer->setExclusiveZone(0);
+            }
+        } else {
+            view->setPosition(QPoint(geo.x() + (geo.width() - view->width()) / 2,
+                                     geo.y() + geo.height() - gap - view->height()));
+        }
+    }
+
+    void showOsd(const QString &kind, int value, bool muted)
+    {
+        QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
+        if (!screen)
+            screen = QGuiApplication::primaryScreen();
+        if (!screen)
+            return;
+        auto it = m_windows.find(screen);
+        if (it == m_windows.end())
+            return;
+        OutputWindows &windows = it.value();
+        if (!windows.osd) {
+            QQuickView *osd = makeView(screen, "Osd.qml");
+            osd->resize(360, 104);
+            osd->setFlag(Qt::WindowTransparentForInput, true);
+            attachLayer(osd, LayerShellQt::Window::LayerOverlay,
+                        anchors({LayerShellQt::Window::AnchorBottom}),
+                        0, LayerShellQt::Window::KeyboardInteractivityNone);
+            setScope(LayerShellQt::Window::get(osd), "on-screen-display");
+            applyOsdPlacement(osd, screen);
+            windows.osd = osd;
+        }
+        qInfo().noquote() << "[osd] show" << kind << value
+                          << (muted ? QStringLiteral("muted") : QString())
+                          << "screen:" << screen->name();
+        QQuickView *view = windows.osd;
+        QQuickItem *root = view->rootObject();
+        if (!root)
+            return;
+        applyOsdPlacement(view, screen);
+        root->setProperty("kind", kind);
+        root->setProperty("value", value);
+        root->setProperty("muted", muted);
+        view->show();
+        m_osdTimer.start();
+    }
+
+    void updatePanelGeometry()
+    {
+        const int panelHeight = m_config->panelHeight();
+        const bool atTop = panelAtTop();
+        for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
+            QScreen *screen = it.key();
+            OutputWindows &windows = it.value();
+            const QRect geo = screen->geometry();
+            if (windows.panel) {
+                windows.panel->resize(geo.width(), panelHeight);
+                windows.panel->setPosition(QPoint(
+                    geo.x(), atTop ? geo.y()
+                                   : geo.y() + geo.height() - panelHeight));
+                if (onWayland()) {
+                    if (auto *layer = LayerShellQt::Window::get(windows.panel)) {
+                        layer->setAnchors(anchors({
+                            LayerShellQt::Window::AnchorLeft,
+                            LayerShellQt::Window::AnchorRight,
+                            atTop ? LayerShellQt::Window::AnchorTop
+                                  : LayerShellQt::Window::AnchorBottom}));
+                        layer->setExclusiveZone(panelHeight);
+                    }
+                }
+            }
+            auto place = [&](QQuickView *popup, bool alignRight, int width, int height) {
+                if (!popup)
+                    return;
+                const int w = qMin(width, qMax(200, geo.width() - 16));
+                const int h = qMin(height, qMax(120, geo.height() - panelHeight - 16));
+                popup->resize(w, h);
+                const int x = alignRight ? geo.x() + geo.width() - w - 8 : geo.x() + 8;
+                const int y = atTop ? geo.y() + panelHeight + 8
+                                    : geo.y() + geo.height() - panelHeight - 8 - h;
+                popup->setPosition(QPoint(x, y));
+                applyPopupPlacement(popup, alignRight);
+            };
+            place(windows.launcher, false, 720, 440);
+            place(windows.calendar, true, 360, 340);
+            place(windows.vitals, true, 340, 220);
+            place(windows.control, true, 380, 700);
+            place(windows.settings, true, 400, 660);
+            place(windows.clipboard, true, 420, 460);
+            place(windows.notifications, true, 420, 560);
+            place(windows.traymenu, true, 320, 420);
+            if (windows.toast) {
+                windows.toast->setPosition(QPoint(geo.x() + geo.width() - 392,
+                                                  geo.y() + 12));
+                applyToastPlacement(windows.toast, screen);
+            }
+            if (windows.osd)
+                applyOsdPlacement(windows.osd, screen);
+        }
+    }
+
+    QQuickView *makePopup(QScreen *screen, const QRect &geo, const char *file,
+                          int width, int height, bool alignRight)
+    {
+        QQuickView *view = makeView(screen, file);
+        const int panelHeight = m_config->panelHeight();
+        const int w = qMin(width, qMax(200, geo.width() - 16));
+        const int h = qMin(height, qMax(120, geo.height() - panelHeight - 16));
+        view->resize(w, h);
+        const bool atTop = panelAtTop();
+        const int x = alignRight ? geo.x() + geo.width() - w - 8 : geo.x() + 8;
+        const int y = atTop ? geo.y() + panelHeight + 8
+                            : geo.y() + geo.height() - panelHeight - 8 - h;
+        view->setPosition(QPoint(x, y));
+        const auto edge = atTop ? LayerShellQt::Window::AnchorTop
+                                : LayerShellQt::Window::AnchorBottom;
+        const auto anchorSet = alignRight
+            ? anchors({edge, LayerShellQt::Window::AnchorRight})
+            : anchors({edge, LayerShellQt::Window::AnchorLeft});
+        attachLayer(view, LayerShellQt::Window::LayerTop, anchorSet, 0,
+                    LayerShellQt::Window::KeyboardInteractivityOnDemand);
+        setScope(LayerShellQt::Window::get(view), "dialog");
+        applyPopupPlacement(view, alignRight);
+        connect(view, &QWindow::activeChanged, this, [this, view]() {
+            if (view->isActive()) {
+                m_popupWasActive.insert(view, true);
+                return;
+            }
+            if (!view->isVisible() || !m_popupWasActive.value(view, false))
+                return;
+            QPointer<QQuickView> ptr(view);
+            QTimer::singleShot(250, this, [this, ptr]() {
+                if (!ptr || !ptr->isVisible() || ptr->isActive()
+                    || !m_popupWasActive.value(ptr, false))
+                    return;
+                hidePopupView(ptr);
+            });
+        });
+        return view;
+    }
+
     void createForScreen(QScreen *screen)
     {
         if (m_windows.contains(screen))
@@ -801,42 +1379,44 @@ private:
         QQuickView *wallpaper = makeView(screen, "Wallpaper.qml");
         wallpaper->resize(geo.size());
         wallpaper->setPosition(geo.topLeft());
-        wallpaper->setFlag(Qt::WindowTransparentForInput, true);
-        attachLayer(wallpaper, LayerShellQt::Window::LayerBackground,
+        if (auto *shell = attachLayer(wallpaper, LayerShellQt::Window::LayerBackground,
                     anchors({LayerShellQt::Window::AnchorLeft,
                              LayerShellQt::Window::AnchorRight,
                              LayerShellQt::Window::AnchorTop,
                              LayerShellQt::Window::AnchorBottom}),
-                    0, LayerShellQt::Window::KeyboardInteractivityNone);
+                    0, LayerShellQt::Window::KeyboardInteractivityNone)) {
+            shell->setScope(QStringLiteral("desktop"));
+            shell->setExclusiveZone(-1);
+            qInfo().noquote() << "[wallpaper] layer background desktop scope for screen"
+                              << screen->name() << "size" << wallpaper->size();
+        } else {
+            qWarning().noquote() << "[wallpaper] layer-shell unavailable for screen"
+                                 << screen->name();
+        }
 
+        const int panelHeight = m_config->panelHeight();
+        const bool atTop = panelAtTop();
         QQuickView *panel = makeView(screen, "Panel.qml");
-        panel->resize(geo.width(), m_panelHeight);
-        panel->setPosition(QPoint(geo.x(), geo.y() + geo.height() - m_panelHeight));
-        attachLayer(panel, LayerShellQt::Window::LayerBottom,
+        panel->resize(geo.width(), panelHeight);
+        panel->setPosition(QPoint(
+            geo.x(), atTop ? geo.y() : geo.y() + geo.height() - panelHeight));
+        attachLayer(panel, LayerShellQt::Window::LayerTop,
                     anchors({LayerShellQt::Window::AnchorLeft,
                              LayerShellQt::Window::AnchorRight,
-                             LayerShellQt::Window::AnchorBottom}),
-                    m_panelHeight, LayerShellQt::Window::KeyboardInteractivityNone);
+                             atTop ? LayerShellQt::Window::AnchorTop
+                                   : LayerShellQt::Window::AnchorBottom}),
+                    panelHeight, LayerShellQt::Window::KeyboardInteractivityNone);
+        setScope(LayerShellQt::Window::get(panel), "dock");
 
-        QQuickView *launcher = makeView(screen, "LauncherPopup.qml");
-        const int lw = qMin(720, geo.width() - 32);
-        launcher->resize(lw, 440);
-        launcher->setPosition(QPoint(geo.x() + 8, geo.y() + geo.height() - m_panelHeight - 448));
-        if (auto *layer = attachLayer(launcher, LayerShellQt::Window::LayerTop,
-                                      anchors({LayerShellQt::Window::AnchorBottom,
-                                               LayerShellQt::Window::AnchorLeft}),
-                                      0, LayerShellQt::Window::KeyboardInteractivityOnDemand))
-            layer->setMargins(QMargins(8, 0, 0, m_panelHeight + 8));
+        OutputWindows windows;
+        windows.wallpaper = wallpaper;
+        windows.panel = panel;
+        m_windows.insert(screen, windows);
 
-        connect(launcher, &QWindow::activeChanged, this, [this, screen, launcher]() {
-            if (launcher->isVisible() && !launcher->isActive())
-                hideLauncher(screen);
-        });
-
-        m_windows.insert(screen, {wallpaper, panel, launcher});
-
+        // Popups, toast and OSD are created on demand to keep startup memory low.
         wallpaper->show();
-        panel->show(); // popup stays hidden until requested
+        panel->show();
+        updateToastWindows();
     }
 
     void destroyForScreen(QScreen *screen)
@@ -844,30 +1424,96 @@ private:
         auto it = m_windows.find(screen);
         if (it == m_windows.end())
             return;
-        delete it.value().launcher;
-        delete it.value().panel;
-        delete it.value().wallpaper;
+        OutputWindows windows = it.value();
         m_windows.erase(it);
+        deleteWindows(windows);
     }
 
-    void showLauncher(QScreen *screen)
+    void deleteWindows(const OutputWindows &windows)
+    {
+        delete windows.osd;
+        delete windows.toast;
+        delete windows.traymenu;
+        delete windows.notifications;
+        delete windows.clipboard;
+        delete windows.settings;
+        delete windows.control;
+        delete windows.vitals;
+        delete windows.calendar;
+        delete windows.launcher;
+        delete windows.panel;
+        delete windows.wallpaper;
+    }
+
+    void showPopupView(QQuickView *view)
+    {
+        if (!view)
+            return;
+        view->show();
+        if (QQuickItem *root = view->rootObject())
+            QMetaObject::invokeMethod(root, "takeFocus");
+        m_popupWasActive.insert(view, false);
+        view->requestActivate();
+    }
+
+    void hidePopupView(QQuickView *view)
+    {
+        if (!view)
+            return;
+        if (view->isVisible())
+            view->hide();
+        if (view->property("_liteshellTrayMenu").toBool() && m_tray)
+            m_tray->closeMenu();
+        m_popupWasActive.insert(view, false);
+    }
+
+    void hideAllPopups(QScreen *screen, QQuickView *except)
     {
         auto it = m_windows.find(screen);
         if (it == m_windows.end())
             return;
-        m_launcher->setFilter(QString());
-        it.value().launcher->show();
-        if (QQuickItem *root = it.value().launcher->rootObject())
-            QMetaObject::invokeMethod(root, "resetSearch");
-        it.value().launcher->requestActivate();
+        const OutputWindows &w = it.value();
+        QQuickView *views[] = {w.launcher, w.calendar, w.vitals, w.control,
+                               w.settings, w.clipboard, w.notifications, w.traymenu};
+        for (QQuickView *view : views) {
+            if (!view || view == except)
+                continue;
+            if (view->isVisible())
+                hidePopupView(view);
+        }
     }
 
-    void hideLauncher(QScreen *screen)
+    void updateToastWindows()
     {
-        auto it = m_windows.find(screen);
-        if (it == m_windows.end())
+        if (!m_notifications)
             return;
-        it.value().launcher->hide();
+        const bool show = m_notifications->hasToast();
+        QScreen *primary = QGuiApplication::primaryScreen();
+        for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
+            OutputWindows &w = it.value();
+            const bool wanted = show && it.key() == primary;
+            if (wanted && !w.toast) {
+                QScreen *screen = it.key();
+                const QRect geo = screen->geometry();
+                QQuickView *toast = makeView(screen, "NotificationToast.qml");
+                toast->resize(380, 112);
+                toast->setPosition(QPoint(geo.x() + geo.width() - 392, geo.y() + 12));
+                attachLayer(toast, LayerShellQt::Window::LayerTop,
+                            anchors({LayerShellQt::Window::AnchorTop,
+                                     LayerShellQt::Window::AnchorRight}),
+                            0, LayerShellQt::Window::KeyboardInteractivityNone);
+                setScope(LayerShellQt::Window::get(toast), "notification");
+                applyToastPlacement(toast, screen);
+                w.toast = toast;
+            }
+            QQuickView *toast = w.toast;
+            if (!toast)
+                continue;
+            if (wanted && !toast->isVisible())
+                toast->show();
+            else if (!wanted && toast->isVisible())
+                toast->hide();
+        }
     }
 
     void registerShortcuts()
@@ -883,19 +1529,45 @@ private:
             connect(action, &QAction::triggered, this,
                     [this, i]() { m_tasks->activateByNumber(i); });
         }
+        auto *clip = new QAction(QStringLiteral("Toggle clipboard history"), this);
+        clip->setObjectName(QStringLiteral("toggle-clipboard"));
+        clip->setProperty("componentName", QStringLiteral("liteshell"));
+        clip->setProperty("componentDisplayName", QStringLiteral("LiteShell"));
+        KGlobalAccel::setGlobalShortcut(clip, QKeySequence(QStringLiteral("Meta+V")));
+        connect(clip, &QAction::triggered, this, [this]() {
+            QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
+            if (!screen)
+                screen = QGuiApplication::primaryScreen();
+            if (screen)
+                togglePopup(QStringLiteral("clipboard"), screen->name());
+        });
     }
 
-    QSettings *m_settings = nullptr;
+    Config *m_config = nullptr;
+    Theme *m_theme = nullptr;
     QQmlEngine *m_engine = nullptr;
     TaskModel *m_tasks = nullptr;
     LauncherModel *m_launcher = nullptr;
     PlasmaWindowClient *m_wayland = nullptr;
-    int m_panelHeight = 44;
+    MediaController *m_media = nullptr;
+    VitalsController *m_vitals = nullptr;
+    SystemControl *m_control = nullptr;
+    PowerManager *m_power = nullptr;
+    ClipboardManager *m_clipboard = nullptr;
+    NotificationServer *m_notifications = nullptr;
+    SystemTray *m_tray = nullptr;
     QHash<QScreen *, OutputWindows> m_windows;
+    QHash<QQuickView *, bool> m_popupWasActive;
+    QTimer m_geometryTimer;
+    QTimer m_osdTimer;
 };
 
 int main(int argc, char *argv[])
 {
+    // Must run before QGuiApplication so Qt Wayland loads the layer-shell
+    // shell integration; otherwise every view is a plain xdg toplevel and
+    // layer/anchor settings are ignored.
+    // LayerShellQt::Window::get(view) enables layer-shell per window on Qt >= 6.5.
     QGuiApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("liteshell"));
     app.setApplicationName(QStringLiteral("liteshell"));
